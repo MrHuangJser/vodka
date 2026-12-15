@@ -1966,12 +1966,21 @@ impl OfflineProgress {
     }
 }
 
-/// Offline entry point: use the same queue and current recorded pipeline
-/// descriptions as gameplay. No title, prediction replay or overlay.
-pub(super) fn prepare_recorded() -> Result<(), String> {
+// Dedicated process only. Do not change gameplay worker counts or retirement.
+// Cached PSOs still require per-process objects and driver validation:
+// https://learn.microsoft.com/windows/win32/api/d3d12/ns-d3d12-d3d12_cached_pipeline_state
+static PREPARE_THREADS: OnceLock<usize> = OnceLock::new();
+
+/// Reuse the gameplay queue without running the title or showing its overlay.
+pub(super) fn prepare_recorded(threads: Option<usize>) -> Result<(), String> {
     use std::io::Write as _;
     if OFFLINE.swap(true, Ordering::AcqRel) {
         return Err("offline pipeline preparation already active".into());
+    }
+    if let Some(count) = threads {
+        let _ = PREPARE_THREADS.set(count.max(1));
+        println!("PSO_LISTING");
+        let _ = std::io::stdout().flush();
     }
     struct Phases;
     impl Drop for Phases {
@@ -1991,12 +2000,25 @@ pub(super) fn prepare_recorded() -> Result<(), String> {
         queue_listed(false, false, Predictions::default())
     };
     let total = OFFLINE_TOTAL.load(Ordering::Acquire);
+    if threads.is_some() && listed == 0 {
+        println!("PSO_EMPTY");
+        return Ok(());
+    }
     let mut last_save = Instant::now();
     let mut progress = OfflineProgress { done: FINISHED.load(Ordering::Acquire), last: last_save };
     let mut stall = StallWatch::default();
     loop {
         let waiting = WAITING.load(Ordering::Acquire);
         let done = FINISHED.load(Ordering::Acquire);
+        if threads.is_some() {
+            let active = WORKERS.load(Ordering::Acquire) as usize;
+            let slots = QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+                .pressure(active).map_or(active, |p| p.slots);
+            let cached = super::blobs::PASSED_OVER.load(Ordering::Relaxed)
+                + super::blobs::LOADED.load(Ordering::Relaxed);
+            let built = super::blobs::MADE.load(Ordering::Relaxed);
+            println!("PSO_PROGRESS {done} {total} {cached} {built} {slots}");
+        }
         println!("PIPELINES {done}/{total} remaining={waiting} cached={} compiled={} loaded={}",
             super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             super::blobs::MADE.load(Ordering::Relaxed),
@@ -2013,11 +2035,20 @@ pub(super) fn prepare_recorded() -> Result<(), String> {
             super::blobs::save_created();
             last_save = Instant::now();
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(500));
     }
     let failures = OFFLINE_FAILED.load(Ordering::Acquire);
     println!("recorded={listed} queued={total} missing={missing} failed={failures}");
     super::blobs::finish_prepared()?;
+    if threads.is_some() {
+        println!("PSO_SKIPPED {}", missing + failures);
+        if FINISHED.load(Ordering::Acquire) != total {
+            return Err("recorded pipeline completion mismatch".into());
+        }
+        // As with unsupported stub pairs, report individual gaps without
+        // preventing Play. Cache persistence and worker failures remain fatal.
+        return Ok(());
+    }
     if super::manifest::mode() == super::manifest::Mode::Off {
         return Err("warm manifest not active".into());
     }
@@ -3088,6 +3119,11 @@ fn worker_plan(
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
 fn worker_count() -> WorkerPlan {
+    if let Some(&n) = PREPARE_THREADS.get() {
+        // Only the dedicated Full process sets this. Admission still goes
+        // through the shared queue's memory-pressure gate.
+        return WorkerPlan { steady: n, initial: n, spawn: n };
+    }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")

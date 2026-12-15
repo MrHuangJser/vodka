@@ -188,8 +188,8 @@ enum Command {
         /// Choose offline preparation. Without either flag, only translate shaders.
         #[arg(long, value_enum)]
         prepare_mode: Option<translate::PrepareMode>,
-        /// Worker threads. Pipeline checks default to 3/4 of logical CPUs,
-        /// capped at 24 (8 on AMD). Low memory can reduce concurrency.
+        /// Full uses all logical CPUs by default on non-AMD hardware and
+        /// replays recorded PSOs. AMD limits and memory throttling still apply.
         #[arg(long)]
         jobs: Option<usize>,
     },

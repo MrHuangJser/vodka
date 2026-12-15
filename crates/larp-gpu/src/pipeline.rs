@@ -1368,7 +1368,16 @@ pub use make::with_render_phase_preloads;
 
 /// Prepare recorded pipelines using the current graphics host, without a title.
 pub fn prepare_recorded_pipelines() -> Result<(), String> {
-    make::prepare_recorded()
+    make::prepare_recorded(None)
+}
+
+/// After Full shader preparation, use the same hardware device, cache and
+/// worker budget. A first installation has no gameplay history to replay.
+pub fn prepare_full_history(threads: usize) -> Result<(), String> {
+    if crate::shader_cache::offline_warp() {
+        return Ok(());
+    }
+    make::prepare_recorded(Some(threads))
 }
 
 #[test]

@@ -130,6 +130,7 @@ function selectedRuntimes() {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
     int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker && !nativeDlss2x(),
+    frameWarp: settingValue('frame_warp'),
   }, state.boot?.platform?.agility)
 }
 

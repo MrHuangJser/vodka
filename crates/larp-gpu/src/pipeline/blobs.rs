@@ -517,8 +517,17 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
+    reusable(name, super::make::OFFLINE.load(Relaxed))
+}
+
+fn reusable(name: &str, offline: bool) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
+    }
+    // Full replay must repair corrupt entries before the first draw. Keep
+    // the cheap index for gameplay; never hash the same file on its hot path.
+    if offline {
+        return valid_payload(name);
     }
     let Some(dir) = entries() else { return false };
     if let Some(key) = parse_hex(name) {
@@ -530,17 +539,33 @@ pub(crate) fn on_disk(name: &str) -> bool {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(Storage),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
+// Keep the validated allocation alive through synchronous driver creation.
+// Only the writer queue shares its buffer; disk reads need no Arc copy.
+enum Storage {
+    Shared(Arc<[u8]>),
+    Disk(Vec<u8>),
+}
+
+impl Storage {
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Disk(bytes) => &bytes[HEADER..],
+        }
+    }
+}
+
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(Storage::Shared(blob.clone()));
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -549,8 +574,8 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
+        Ok(bytes) if validated_payload(&bytes).is_some() => Found::Blob(Storage::Disk(bytes)),
+        Ok(_) => Found::Damaged,
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -733,11 +758,12 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
+        Found::Blob(storage) => {
+            let blob = storage.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(&blob) })
+                create(Attempt { name, cached: Some(blob) })
             };
             match made {
                 Ok(pso) => {
@@ -1490,12 +1516,19 @@ mod tests {
             assert_eq!(validated_payload(&bytes), Some(expected));
             assert!(on_disk(name));
             assert!(valid_payload(name));
+            assert!(reusable(name, true));
+            for _ in 0..2 {
+                let Found::Blob(storage) = read(name) else { panic!("missing warm entry") };
+                assert_eq!(storage.payload(), expected);
+            }
             if name == last {
                 // A stale index entry or a file with the right length is not enough.
                 let mut damaged = bytes;
                 damaged[HEADER] ^= 1;
                 std::fs::write(&path, damaged)?;
                 assert!(!valid_payload(name));
+                assert!(!reusable(name, true));
+                assert!(matches!(read(name), Found::Damaged));
             }
             std::fs::remove_file(path)?;
             assert!(!valid_payload(name));

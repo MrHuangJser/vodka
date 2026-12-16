@@ -2052,7 +2052,7 @@ fn queue_listed(lazy: bool, replay_drawn: bool, plan: Predictions) -> (usize, u6
     (count, without_shader)
 }
 
-static OFFLINE: AtomicBool = AtomicBool::new(false);
+pub(super) static OFFLINE: AtomicBool = AtomicBool::new(false);
 static OFFLINE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static OFFLINE_FAILED: AtomicU64 = AtomicU64::new(0);
 
@@ -2155,6 +2155,7 @@ pub(super) fn prepare_recorded(threads: Option<usize>) -> Result<(), String> {
     let failures = OFFLINE_FAILED.load(Ordering::Acquire);
     println!("recorded={listed} queued={total} missing={missing} failed={failures}");
     super::blobs::finish_prepared()?;
+    super::blobs::report_cache_reuse("offline");
     if threads.is_some() {
         println!("PSO_SKIPPED {}", missing + failures);
         if FINISHED.load(Ordering::Acquire) != total {
@@ -2533,7 +2534,7 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
             Row {
                 band: Band::Plain,
                 spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
+                    Span { column: 0, text: "Preparing pipelines".into(), tone: Tone::Text },
                     Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
                 ],
             },

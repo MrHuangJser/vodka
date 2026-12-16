@@ -40,7 +40,12 @@ use crate::list::{WorkerSlot, pack_owner, unpack_owner};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod loading;
 mod prebind;
+
+#[cfg(test)]
+#[path = "../../tests/unit/loading_workers.rs"]
+mod loading_workers;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
@@ -2649,6 +2654,9 @@ struct Queue {
     // Only opt-in reserves can grow the fitted pool. The first phase to
     // finish closes admission permanently, even during worker creation.
     recovery: Option<StartupRecovery>,
+    // Independent of opt-in recovery: park across a menu gap, permanently
+    // release at the render-phase fence, not at the first empty interval.
+    loading: Option<loading::Burst>,
     reserves_retired: bool,
     // Tighter resource at the last worker admission check (#1195).
     tighter: super::MemoryLimit,
@@ -2669,6 +2677,7 @@ impl Queue {
             compiling: Vec::new(),
             bulk_limit: BulkLimit::Full,
             recovery: None,
+            loading: None,
             reserves_retired: false,
             tighter: super::MemoryLimit::Ram,
             preload_deadline: None,
@@ -2699,11 +2708,17 @@ impl Queue {
         self.reserves_retired = true;
         self.recovery = None;
         if !still_bulk {
+            if let Some(burst) = &mut self.loading {
+                burst.reset();
+            }
             self.bulk_limit = BulkLimit::Full;
         }
     }
 
     fn retire_worker(&mut self, worker: usize, plan: &WorkerPlan, holding: bool) -> bool {
+        if worker >= plan.spawn && self.loading.is_some() {
+            return false;
+        }
         if leaves(worker, plan.steady, holding) || (self.reserves_retired && worker >= plan.initial) {
             self.done(worker);
             return true;
@@ -2714,6 +2729,7 @@ impl Queue {
     fn pressure(&self, workers: usize) -> Option<Pressure> {
         // Parked reserves aren't evidence of low RAM or commit.
         let workers = self.recovery.as_ref().map_or(workers, |r| workers.min(r.slots));
+        let workers = self.loading.as_ref().map_or(workers, |b| workers.min(b.slots));
         let slots = self.bulk_limit.slots(workers);
         (slots < workers && self.has_jobs()).then_some(Pressure {
             resource: self.tighter,
@@ -2749,7 +2765,10 @@ impl Queue {
                 }
             }
         }
-        let slots = if let Some(recovery) = &mut self.recovery {
+        let slots = if let Some(burst) = &mut self.loading {
+            burst.observe(headroom, WAITING.load(Ordering::Relaxed), Instant::now());
+            burst.slots
+        } else if let Some(recovery) = &mut self.recovery {
             recovery.observe(headroom, Instant::now());
             recovery.slots
         } else {
@@ -2828,6 +2847,9 @@ impl Queue {
     }
 
     fn begin(&mut self, worker: usize, p: &Pending) {
+        if let Some(burst) = &mut self.loading {
+            burst.claimed(worker);
+        }
         for (key, started) in p.stage_keys() {
             // The queue lock serializes first use. Only a quad pixel
             // program has the low bit set in its stage key.
@@ -2942,6 +2964,9 @@ fn set_worker_phase(flag: &AtomicBool, active: bool) {
     flag.store(active, Ordering::Relaxed);
     if !active {
         queue.end_phase(bulk_building());
+        if std::ptr::eq(flag, &AT_PHASES) && let Some(burst) = queue.loading.take() {
+            burst.report();
+        }
     }
     for work in [Work::Any, Work::Requested, Work::Parked] {
         work.signal().notify_all();
@@ -3108,8 +3133,10 @@ impl Drop for PipelineOwnerGuard<'_> {
 fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>) -> Option<PipelineOwnerGuard<'a>> {
     let drawn_floor = drawn_preload_floor();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let cap = in_world_worker_cap();
-    let req_cap = in_world_requested_cap();
+    // Even explicit gameplay caps cannot borrow the loading-only workers
+    // between a drained menu and the play fence.
+    let cap = in_world_worker_cap().min(plan.spawn);
+    let req_cap = in_world_requested_cap().min(plan.spawn);
     loop {
         if queue.retire_worker(worker, plan, startup_active()) {
             return None;
@@ -3346,11 +3373,11 @@ fn worker_plan(
 
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
-fn worker_count() -> WorkerPlan {
+fn worker_count() -> (WorkerPlan, Option<loading::Burst>) {
     if let Some(&n) = PREPARE_THREADS.get() {
         // Only the dedicated Full process sets this. Admission still goes
         // through the shared queue's memory-pressure gate.
-        return WorkerPlan { steady: n, initial: n, spawn: n };
+        return (WorkerPlan { steady: n, initial: n, spawn: n }, None);
     }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -3373,12 +3400,17 @@ fn worker_count() -> WorkerPlan {
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
     let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let loading = loading::Burst::automatic(
+        &plan, logical, ram_gib, larp_shader::emit::host_nvidia() && !crate::host::on_wine(),
+        OFFLINE.load(Ordering::Relaxed), asked.is_some() || recover || !startup_active(),
+    );
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
+        loading_ceiling = loading.as_ref().map_or(plan.spawn, |b| b.ceiling),
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
         "host pipeline workers: started"
     );
-    plan
+    (plan, loading)
 }
 
 /// Tightest of Windows virtual commit headroom (`ullAvailPageFile`) and
@@ -3736,12 +3768,19 @@ fn workers() -> bool {
         // or manifest loading has probed the adapter.
         let _ = crate::host::host();
         crate::drivercache::start();
-        let plan = worker_count();
+        let (plan, loading) = worker_count();
+        let spawn = {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if !queue.reserves_retired {
+                queue.loading = loading;
+            }
+            queue.loading.as_ref().map_or(plan.spawn, |b| b.ceiling)
+        };
         let slots = PIPELINE_WORKER_SLOTS.get_or_init(|| {
-            (0..plan.spawn).map(|_| WorkerSlot::new()).collect()
+            (0..spawn).map(|_| WorkerSlot::new()).collect()
         });
         let prebind_on_worker = !OFFLINE.load(Ordering::Relaxed) && prebind::enabled();
-        for _ in 0..plan.spawn {
+        for _ in 0..spawn {
             // Failed spawns must not leave a hole at worker zero, the only
             // worker guaranteed to drain under critical memory pressure.
             let i = started;
@@ -3757,11 +3796,8 @@ fn workers() -> bool {
                     let mut current_bulk = None;
                     sync_worker_priority(bulk_building(), &mut current_bulk);
                     loop {
-                        if leaves(i, plan.steady, startup_active()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
+                        // next() decides retirement under QUEUE, including a
+                        // loading worker waiting across the two batches.
                         let bulk = bulk_building();
                         sync_worker_priority(bulk, &mut current_bulk);
                         if !bulk {
@@ -3785,8 +3821,13 @@ fn workers() -> bool {
         }
         // start() cannot enqueue until this OnceLock returns. Use the
         // actual contiguous pool size in case some spawns failed.
-        if plan.spawn > plan.initial {
-            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).finish_spawning(plan.initial, started);
+        if plan.spawn > plan.initial || spawn > plan.spawn {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(burst) = &mut queue.loading {
+                burst.ceiling = started.min(burst.ceiling);
+            } else if plan.spawn > plan.initial {
+                queue.finish_spawning(plan.initial, started);
+            }
         }
         started != 0
     })

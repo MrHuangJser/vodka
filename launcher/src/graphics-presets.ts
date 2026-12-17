@@ -78,7 +78,7 @@ function matchesPreset({ launch, settings }: GraphicsPreset): boolean {
     Object.entries(settings).every(([key, value]) => settingValue(key) === value)
 }
 
-function applyPreset({ launch, settings }: GraphicsPreset, label: string): void {
+function applyPreset({ launch, settings }: GraphicsPreset, label?: string): void {
   if (Object.keys(launch).length) {
     Object.assign(state.config.launch, launch)
     void saveConfig().catch(() => undefined) // saveConfig reports the error.
@@ -124,4 +124,4 @@ function applyBestPreset(): void {
   views.refreshSettingsViewPreservingFocus()
 }
 
-export { applyBestPreset, applyGraphicsPreset, graphicsPresets, matchesPreset, presetOverrides, upscalingPresetLabel }
+export { applyBestPreset, applyGraphicsPreset, applyPreset, graphicsPresets, matchesPreset, presetOverrides, upscalingPresetLabel }

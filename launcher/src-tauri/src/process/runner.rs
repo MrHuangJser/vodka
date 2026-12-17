@@ -164,6 +164,9 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            for line in crate::diagnostics::startup_gpu_lines(&hardware) {
+                output.note(line);
+            }
             let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
             if kind == Kind::Play
                 && config.launch.auto_minimize
